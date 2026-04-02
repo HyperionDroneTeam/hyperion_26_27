@@ -1,0 +1,193 @@
+from pymavlink import mavutil
+import time, threading, math
+
+# ── Config ───────────────────────────────────────────────────
+HOME_LAT = 38.221253;  HOME_LON = 21.751746   # Takeoff + Land
+WP1_LAT  = 38.222201;  WP1_LON  = 21.751548   # Waypoint 1
+WP2_LAT  = 38.222287;  WP2_LON  = 21.752278   # Waypoint 2
+WP3_LAT  = 38.221330;  WP3_LON  = 21.752479   # Waypoint 3
+
+ALT       = 30.0
+MAX_SPEED = 7.0
+V_SPEED   = 3.0
+YAW_RATE  = 60.0
+LOOPS     = 1
+
+# ── GPS to NED ───────────────────────────────────────────────
+def gps_to_ned(lat, lon):
+    n = math.radians(lat - HOME_LAT) * 6371000
+    e = math.radians(lon - HOME_LON) * 6371000 * math.cos(math.radians(HOME_LAT))
+    return n, e
+
+HOME_N, HOME_E = 0.0, 0.0
+WP1_N,  WP1_E  = gps_to_ned(WP1_LAT, WP1_LON)
+WP2_N,  WP2_E  = gps_to_ned(WP2_LAT, WP2_LON)
+WP3_N,  WP3_E  = gps_to_ned(WP3_LAT, WP3_LON)
+
+print(f"HOME: N={HOME_N:.1f}m  E={HOME_E:.1f}m  (takeoff + land)")
+print(f"WP1:  N={WP1_N:.1f}m  E={WP1_E:.1f}m")
+print(f"WP2:  N={WP2_N:.1f}m  E={WP2_E:.1f}m")
+print(f"WP3:  N={WP3_N:.1f}m  E={WP3_E:.1f}m")
+
+def compass(n1, e1, n2, e2):
+    return (math.degrees(math.atan2(e2 - e1, n2 - n1)) + 360) % 360
+
+# ── Connect ──────────────────────────────────────────────────
+master = mavutil.mavlink_connection('tcp:10.42.0.1:14542')
+print("Waiting for heartbeat...")
+master.wait_heartbeat()
+print("Connected")
+
+goal = {'n': 0.0, 'e': 0.0, 'z': -2.0, 'yaw': 0.0}
+sp   = {'n': 0.0, 'e': 0.0, 'z': -2.0, 'yaw': 0.0}
+pos  = {'x': 0.0, 'y': 0.0, 'z': 0.0}
+streaming = True
+DT = 0.05
+
+# ── Stream thread ────────────────────────────────────────────
+def stream():
+    while streaming:
+        dn = goal['n'] - sp['n']
+        de = goal['e'] - sp['e']
+        hdist = math.sqrt(dn**2 + de**2)
+        step_h = MAX_SPEED * DT
+        if hdist > step_h:
+            sp['n'] += (dn / hdist) * step_h
+            sp['e'] += (de / hdist) * step_h
+        else:
+            sp['n'] = goal['n']
+            sp['e'] = goal['e']
+
+        dz = goal['z'] - sp['z']
+        step_v = V_SPEED * DT
+        if abs(dz) > step_v:
+            sp['z'] += math.copysign(step_v, dz)
+        else:
+            sp['z'] = goal['z']
+
+        dyaw = (goal['yaw'] - sp['yaw'] + 180) % 360 - 180
+        step_y = YAW_RATE * DT
+        if abs(dyaw) > step_y:
+            sp['yaw'] += math.copysign(step_y, dyaw)
+        else:
+            sp['yaw'] = goal['yaw']
+        sp['yaw'] = sp['yaw'] % 360
+
+        master.mav.set_position_target_local_ned_send(
+            0,
+            master.target_system, master.target_component,
+            mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            0b101111111000,
+            sp['n'], sp['e'], sp['z'],
+            0, 0, 0, 0, 0, 0,
+            math.radians(sp['yaw']), 0
+        )
+
+        msg = master.recv_match(type='LOCAL_POSITION_NED', blocking=False)
+        if msg:
+            pos['x'] = msg.x
+            pos['y'] = msg.y
+            pos['z'] = msg.z
+
+        time.sleep(DT)
+
+threading.Thread(target=stream, daemon=True).start()
+time.sleep(1)
+
+# ── GPS fix ──────────────────────────────────────────────────
+print("Waiting for GPS fix...")
+while True:
+    g = master.recv_match(type='GPS_RAW_INT', blocking=True, timeout=5)
+    if g and g.fix_type >= 3:
+        print(f"GPS fix  sats={g.satellites_visible}")
+        break
+
+# ── OFFBOARD mode ────────────────────────────────────────────
+print("Switching to OFFBOARD...")
+master.mav.set_mode_send(
+    master.target_system,
+    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+    6 << 16
+)
+for _ in range(30):
+    hb = master.recv_match(type='HEARTBEAT', blocking=True, timeout=1)
+    if hb and hb.custom_mode == (6 << 16):
+        print("OFFBOARD confirmed")
+        break
+    time.sleep(0.5)
+
+# ── Arm ──────────────────────────────────────────────────────
+print("Arming...")
+master.mav.command_long_send(
+    master.target_system, master.target_component,
+    mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+    1, 0, 0, 0, 0, 0, 0
+)
+time.sleep(3)
+
+# ── Helpers ──────────────────────────────────────────────────
+def wait_altitude(target_z, tol=1.0, timeout=50):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        diff = abs(pos['z'] - target_z)
+        print(f"    alt={-pos['z']:.1f}m  target={-target_z:.1f}m", end='\r')
+        if diff < tol:
+            print()
+            return True
+        time.sleep(0.1)
+    print("\n  Altitude timeout")
+    return False
+
+def wait_pos(tn, te, tz, radius=6.0, timeout=120):   # ← optimized: 3.0 → 6.0m
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        dist = math.sqrt((pos['x'] - tn)**2 + (pos['y'] - te)**2 + (pos['z'] - tz)**2)
+        print(f"    dist={dist:.1f}m", end='\r')
+        if dist < radius:
+            print()
+            return True
+        time.sleep(0.1)
+    print("\n  Timeout")
+    return False
+
+def go(n, e, z_neg, label, from_n, from_e):
+    goal['yaw'] = compass(from_n, from_e, n, e)
+    goal['n'] = n
+    goal['e'] = e
+    goal['z'] = z_neg
+    print(f"  Flying to {label}  yaw={goal['yaw']:.1f}")
+    wait_pos(n, e, z_neg)
+    print(f"  {label} reached")
+
+# ── Mission ──────────────────────────────────────────────────
+print("\n[1] Taking off to 30m...")
+goal['z'] = -ALT
+wait_altitude(-ALT, tol=1.0, timeout=50)
+print("At 30m")                                        # ← removed time.sleep(0.5)
+
+for loop in range(LOOPS):
+    print(f"\n[Loop {loop + 1} of {LOOPS}]")
+
+    print("  [1/4] HOME → WP1")
+    go(WP1_N, WP1_E, -ALT, "WP1", from_n=HOME_N, from_e=HOME_E)
+
+    print("  [2/4] WP1 → WP2")
+    go(WP2_N, WP2_E, -ALT, "WP2", from_n=WP1_N, from_e=WP1_E)
+
+    print("  [3/4] WP2 → WP3")
+    go(WP3_N, WP3_E, -ALT, "WP3", from_n=WP2_N, from_e=WP2_E)
+
+    print("  [4/4] WP3 → HOME")
+    go(HOME_N, HOME_E, -ALT, "HOME", from_n=WP3_N, from_e=WP3_E)
+
+    print(f"  Loop {loop + 1} complete")
+
+print("\n[Final] Landing at HOME...")
+streaming = False
+time.sleep(0.2)
+master.mav.command_long_send(
+    master.target_system, master.target_component,
+    mavutil.mavlink.MAV_CMD_NAV_LAND, 0,
+    0, 0, 0, 0, 0, 0, 0
+)
+print("Mission complete!")
